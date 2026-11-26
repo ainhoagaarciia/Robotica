@@ -4,7 +4,7 @@ package_name = 'practica1_cinematica'
 
 setup(
     name=package_name,
-    version='0.0.0',
+    version='1.0.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -13,10 +13,13 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='laboratorio',
-    maintainer_email='laboratorio@todo.todo',
-    description='TODO: Package description',
-    license='TODO: License declaration',
+    maintainer='Ainhoa Garcia Puebla, Xabier Unzilla',
+    maintainer_email='agarciapuebla@gmail.com',
+    description=(
+        'Captura de posicion, velocidad y aceleracion articular del UR3e '
+        'en trayectorias Joint, Lineal y Circular.'
+    ),
+    license='Apache-2.0',
     extras_require={
         'test': [
             'pytest',
@@ -24,7 +27,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'capturar_trayectorias = practica1_cinematica.capturar_trayectorias:main'
+            'capturar_trayectorias = practica1_cinematica.capturar_trayectorias:main',
         ],
     },
 )

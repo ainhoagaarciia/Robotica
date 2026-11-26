@@ -3,12 +3,13 @@
 """Nodo ROS 2 para ejecutar trayectorias y registrar estados articulares."""
 import copy
 import csv
+from datetime import datetime
 import math
+from pathlib import Path
 import threading
 import time
-from datetime import datetime
-from pathlib import Path
 from typing import Any, TypedDict
+
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, RobotTrajectory
@@ -22,7 +23,15 @@ from rclpy.time import Time
 from robotica_msgs.msg import JointMotion
 from sensor_msgs.msg import JointState
 from tf2_ros import Buffer, TransformListener
-JOINTS = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint', 'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
+
+JOINTS = [
+    'shoulder_pan_joint',
+    'shoulder_lift_joint',
+    'elbow_joint',
+    'wrist_1_joint',
+    'wrist_2_joint',
+    'wrist_3_joint',
+]
 REFERENCE_FRAME = 'world'
 END_EFFECTOR_LINK = 'wrist_3_link'
 JOINT_STATES_TOPIC = '/joint_states'
@@ -32,7 +41,13 @@ EXECUTE_TRAJECTORY_ACTION = 'execute_trajectory'
 CARTESIAN_PATH_SERVICE = 'compute_cartesian_path'
 PLANNING_GROUP = 'robot'
 MESSAGE_QUEUE_SIZE = 10
+NANOSECONDS_PER_SECOND = 1_000_000_000
 ACTION_SERVER_TIMEOUT_SEC = 30.0
+SHUTDOWN_TIMEOUT_SEC = 5.0
+PLANNING_ATTEMPTS = 10
+PLANNING_TIME_SEC = 5.0
+GOAL_CONSTRAINT_WEIGHT = 1.0
+CARTESIAN_JUMP_THRESHOLD = 0.0  # 0.0 desactiva la comprobación de saltos articulares.
 STATE_WAIT_TIMEOUT_SEC = 20.0
 STATE_POLL_INTERVAL_SEC = 0.05
 TRANSFORM_TIMEOUT_SEC = 5.0
@@ -50,9 +65,20 @@ CIRCLE_POINT_COUNT = 32
 MOVEMENT_VELOCITY_THRESHOLD_RAD_S = 0.001
 MOVEMENT_POSITION_THRESHOLD_RAD = 1e-05
 INITIAL_JOINT_TARGET_RAD = [0.0, -math.pi / 2, -math.pi / 2, -math.pi / 2, math.pi / 2, 0.0]
+CSV_COLUMNS = [
+    'trayectoria',
+    'tiempo_s',
+    'fuente_tiempo',
+    'articulacion',
+    'posicion_rad',
+    'velocidad_rad_s',
+    'aceleracion_rad_s2',
+]
+
 
 class MuestraArticular(TypedDict):
     """Fila de datos capturada para una articulacion y una marca temporal."""
+
     trayectoria: str
     tiempo_s: float
     fuente_tiempo: str
@@ -60,9 +86,21 @@ class MuestraArticular(TypedDict):
     posicion_rad: float
     velocidad_rad_s: float | None
     aceleracion_rad_s2: float | None
+
+
+# Descripción legible de una ruta cartesiana y sus poses objetivo.
 RutaCartesiana = tuple[str, list[Pose]]
 
+
 class CapturadorTrayectorias(Node):
+    """
+    Nodo que mueve el UR3e con MoveIt y registra su cinemática articular.
+
+    Ejecuta tres trayectorias (articular, lineal y circular). Mientras cada una
+    se ejecuta, el suscriptor de ``/joint_states`` calcula velocidad y
+    aceleración, guarda solo las muestras en movimiento en un CSV por
+    trayectoria y las publica como ``JointMotion``.
+    """
 
     def __init__(self) -> None:
         """Prepara la captura articular y las acciones de MoveIt."""
@@ -74,9 +112,11 @@ class CapturadorTrayectorias(Node):
         self._muestras: list[MuestraArticular] = []
         self._velocidad_anterior: dict[str, tuple[float, float]] = {}
         self._estado_anterior: dict[str, tuple[float, float]] = {}
-        self.create_subscription(JointState, JOINT_STATES_TOPIC, self._al_recibir_estado, MESSAGE_QUEUE_SIZE)
+        self.create_subscription(
+            JointState, JOINT_STATES_TOPIC, self._al_recibir_estado, MESSAGE_QUEUE_SIZE)
         # Publica cada muestra capturada durante el movimiento como JointMotion.
-        self._publicador_movimiento = self.create_publisher(JointMotion, JOINT_MOTION_TOPIC, MESSAGE_QUEUE_SIZE)
+        self._publicador_movimiento = self.create_publisher(
+            JointMotion, JOINT_MOTION_TOPIC, MESSAGE_QUEUE_SIZE)
         self._move_group = ActionClient(self, MoveGroup, MOVE_GROUP_ACTION)
         self._execute = ActionClient(self, ExecuteTrajectory, EXECUTE_TRAJECTORY_ACTION)
         self._cartesian = self.create_client(GetCartesianPath, CARTESIAN_PATH_SERVICE)
@@ -102,16 +142,17 @@ class CapturadorTrayectorias(Node):
 
     def _al_recibir_estado(self, msg: JointState) -> None:
         """Publica y guarda muestras solo mientras detecta movimiento."""
-        tiempo_ns = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
+        tiempo_ns = msg.header.stamp.sec * NANOSECONDS_PER_SECOND + msg.header.stamp.nanosec
         fuente_tiempo = 'joint_states.header.stamp'
         # Cabecera de los mensajes JointMotion: la misma marca de tiempo
         # que se guarda en el CSV, para que ambos datos sean comparables.
         sello_tiempo = copy.deepcopy(msg.header)
         if tiempo_ns == 0:
             sello_tiempo.stamp = self.get_clock().now().to_msg()
-            tiempo_ns = sello_tiempo.stamp.sec * 1000000000 + sello_tiempo.stamp.nanosec
+            tiempo_ns = (sello_tiempo.stamp.sec * NANOSECONDS_PER_SECOND
+                         + sello_tiempo.stamp.nanosec)
             fuente_tiempo = 'reloj_ros'
-        tiempo_s = tiempo_ns / 1000000000
+        tiempo_s = tiempo_ns / NANOSECONDS_PER_SECOND
         articulaciones: list[tuple[str, float, float | None, float | None]] = []
         muestras_movimiento: list[JointMotion] = []
         with self._lock:
@@ -133,9 +174,18 @@ class CapturadorTrayectorias(Node):
                             velocidad_estimada = desplazamiento / dt
                 velocidad_mensaje = msg.velocity[indice] if indice < len(msg.velocity) else None
                 velocidad = velocidad_mensaje
-                if velocidad is None or (abs(velocidad) <= MOVEMENT_VELOCITY_THRESHOLD_RAD_S and velocidad_estimada is not None):
+                # Si el simulador no publica velocidad (o la publica a cero),
+                # se usa la estimada por diferencias finitas de posición.
+                velocidad_casi_nula = (
+                    velocidad is not None
+                    and abs(velocidad) <= MOVEMENT_VELOCITY_THRESHOLD_RAD_S
+                )
+                if velocidad is None or (velocidad_casi_nula and velocidad_estimada is not None):
                     velocidad = velocidad_estimada
-                articulacion_en_movimiento = velocidad is not None and abs(velocidad) > MOVEMENT_VELOCITY_THRESHOLD_RAD_S
+                articulacion_en_movimiento = (
+                    velocidad is not None
+                    and abs(velocidad) > MOVEMENT_VELOCITY_THRESHOLD_RAD_S
+                )
                 hay_movimiento = hay_movimiento or articulacion_en_movimiento
                 velocidad_previa = self._velocidad_anterior.get(nombre)
                 if velocidad is not None and velocidad_previa is not None:
@@ -152,7 +202,15 @@ class CapturadorTrayectorias(Node):
             if not self._capturando or not hay_movimiento:
                 return
             for nombre, posicion, velocidad, aceleracion in articulaciones:
-                self._muestras.append({'trayectoria': self._trayectoria, 'tiempo_s': tiempo_s, 'fuente_tiempo': fuente_tiempo, 'articulacion': nombre, 'posicion_rad': posicion, 'velocidad_rad_s': velocidad, 'aceleracion_rad_s2': aceleracion})
+                self._muestras.append({
+                    'trayectoria': self._trayectoria,
+                    'tiempo_s': tiempo_s,
+                    'fuente_tiempo': fuente_tiempo,
+                    'articulacion': nombre,
+                    'posicion_rad': posicion,
+                    'velocidad_rad_s': velocidad,
+                    'aceleracion_rad_s2': aceleracion,
+                })
                 muestra = JointMotion()
                 muestra.header = copy.deepcopy(sello_tiempo)
                 muestra.trajectory = self._trayectoria
@@ -193,14 +251,22 @@ class CapturadorTrayectorias(Node):
     def _planificar_articulaciones(self, objetivo: list[float]) -> RobotTrajectory:
         """Planifica un objetivo articular sin ejecutarlo."""
         if len(objetivo) != len(JOINTS):
-            raise ValueError(f'Se esperaban {len(JOINTS)} valores articulares; se recibieron {len(objetivo)}.')
+            raise ValueError(
+                f'Se esperaban {len(JOINTS)} valores articulares; '
+                f'se recibieron {len(objetivo)}.')
         restricciones = Constraints()
         for nombre, valor in zip(JOINTS, objetivo):
-            restricciones.joint_constraints.append(JointConstraint(joint_name=nombre, position=float(valor), tolerance_above=JOINT_GOAL_TOLERANCE_RAD, tolerance_below=JOINT_GOAL_TOLERANCE_RAD, weight=1.0))
+            restricciones.joint_constraints.append(JointConstraint(
+                joint_name=nombre,
+                position=float(valor),
+                tolerance_above=JOINT_GOAL_TOLERANCE_RAD,
+                tolerance_below=JOINT_GOAL_TOLERANCE_RAD,
+                weight=GOAL_CONSTRAINT_WEIGHT,
+            ))
         goal = MoveGroup.Goal()
         goal.request.group_name = PLANNING_GROUP
-        goal.request.num_planning_attempts = 10
-        goal.request.allowed_planning_time = 5.0
+        goal.request.num_planning_attempts = PLANNING_ATTEMPTS
+        goal.request.allowed_planning_time = PLANNING_TIME_SEC
         goal.request.max_velocity_scaling_factor = VELOCITY_SCALE
         goal.request.max_acceleration_scaling_factor = ACCELERATION_SCALE
         goal.request.goal_constraints.append(restricciones)
@@ -213,12 +279,18 @@ class CapturadorTrayectorias(Node):
             raise RuntimeError('MoveIt rechazó la planificación articular.')
         resultado = self._esperar(handle.get_result_async()).result
         if resultado.error_code.val != MoveItErrorCodes.SUCCESS:
-            raise RuntimeError(f'Falló la planificación articular (código {resultado.error_code.val}).')
+            raise RuntimeError(
+                f'Falló la planificación articular (código {resultado.error_code.val}).')
         return resultado.planned_trajectory
 
     def _pose_actual(self) -> Pose:
         """Obtiene en el frame de referencia la pose actual del efector."""
-        transformacion = self._tf_buffer.lookup_transform(REFERENCE_FRAME, END_EFFECTOR_LINK, Time(), timeout=Duration(seconds=TRANSFORM_TIMEOUT_SEC))
+        transformacion = self._tf_buffer.lookup_transform(
+            REFERENCE_FRAME,
+            END_EFFECTOR_LINK,
+            Time(),
+            timeout=Duration(seconds=TRANSFORM_TIMEOUT_SEC),
+        )
         pose = Pose()
         pose.position.x = transformacion.transform.translation.x
         pose.position.y = transformacion.transform.translation.y
@@ -239,7 +311,7 @@ class CapturadorTrayectorias(Node):
         peticion.link_name = END_EFFECTOR_LINK
         peticion.waypoints = [self._pose_actual(), *poses]
         peticion.max_step = CARTESIAN_MAX_STEP_M
-        peticion.jump_threshold = 0.0
+        peticion.jump_threshold = CARTESIAN_JUMP_THRESHOLD
         peticion.avoid_collisions = True
         peticion.max_velocity_scaling_factor = VELOCITY_SCALE
         peticion.max_acceleration_scaling_factor = ACCELERATION_SCALE
@@ -254,9 +326,13 @@ class CapturadorTrayectorias(Node):
             if respuesta.fraction >= CARTESIAN_MIN_FRACTION:
                 self.get_logger().info(f'Recorrido cartesiano planificado: {descripcion}.')
                 return respuesta.solution
-            resultados.append(f'{descripcion}: {respuesta.fraction:.1%} (código {respuesta.error_code.val})')
+            resultados.append(
+                f'{descripcion}: {respuesta.fraction:.1%} '
+                f'(código {respuesta.error_code.val})')
         detalle = '; '.join(resultados)
-        raise RuntimeError(f'MoveIt no pudo planificar ninguno de los recorridos cartesianos probados: {detalle}.')
+        raise RuntimeError(
+            'MoveIt no pudo planificar ninguno de los recorridos cartesianos '
+            f'probados: {detalle}.')
 
     def _ejecutar_y_guardar(self, nombre: str, trayectoria: RobotTrajectory) -> None:
         """Ejecuta una trayectoria y guarda las muestras en un CSV."""
@@ -269,7 +345,9 @@ class CapturadorTrayectorias(Node):
                 raise RuntimeError(f'MoveIt rechazó la trayectoria «{nombre}».')
             resultado = self._esperar(handle.get_result_async()).result
             if resultado.error_code.val != MoveItErrorCodes.SUCCESS:
-                raise RuntimeError(f'Falló la ejecución de la trayectoria «{nombre}»: código MoveIt {resultado.error_code.val}.')
+                raise RuntimeError(
+                    f'Falló la ejecución de la trayectoria «{nombre}»: '
+                    f'código MoveIt {resultado.error_code.val}.')
             time.sleep(TRAJECTORY_SETTLE_TIME_SEC)
         finally:
             time.sleep(CAPTURE_SETTLE_TIME_SEC)
@@ -284,9 +362,8 @@ class CapturadorTrayectorias(Node):
         carpeta.mkdir(parents=True, exist_ok=True)
         marca_tiempo = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         ruta = carpeta / f'{marca_tiempo}_{nombre}.csv'
-        columnas = ['trayectoria', 'tiempo_s', 'fuente_tiempo', 'articulacion', 'posicion_rad', 'velocidad_rad_s', 'aceleracion_rad_s2']
         with ruta.open('w', newline='', encoding='utf-8') as archivo:
-            escritor = csv.DictWriter(archivo, fieldnames=columnas)
+            escritor = csv.DictWriter(archivo, fieldnames=CSV_COLUMNS)
             escritor.writeheader()
             escritor.writerows(muestras)
         print(f'Datos guardados: {ruta} ({len(muestras)} filas)')
@@ -302,7 +379,8 @@ class CapturadorTrayectorias(Node):
         for eje in ('x', 'y', 'z'):
             for sentido in (-1.0, 1.0):
                 destino = copy.deepcopy(pose)
-                setattr(destino.position, eje, getattr(pose.position, eje) + sentido * LINEAR_OFFSET_M)
+                desplazado = getattr(pose.position, eje) + sentido * LINEAR_OFFSET_M
+                setattr(destino.position, eje, desplazado)
                 descripcion = f'{eje} {sentido * LINEAR_OFFSET_M:.3f} m'
                 lineales.append((descripcion, [destino]))
         plan_lineal = self._planificar_cartesiana(lineales)
@@ -338,7 +416,8 @@ class CapturadorTrayectorias(Node):
         plan_circular = self._planificar_cartesiana(circulares)
         self._ejecutar_y_guardar('circular', plan_circular)
 
-def main(args: list[str] | None=None) -> None:
+
+def main(args: list[str] | None = None) -> None:
     """Inicializa ROS 2, ejecuta la practica y libera sus recursos."""
     rclpy.init(args=args)
     node: CapturadorTrayectorias | None = None
@@ -358,13 +437,15 @@ def main(args: list[str] | None=None) -> None:
             print(f'Error al iniciar el capturador: {error}')
         raise
     finally:
-        executor.shutdown(timeout_sec=5.0)
+        executor.shutdown(timeout_sec=SHUTDOWN_TIMEOUT_SEC)
         if hilo is not None:
-            hilo.join(timeout=5.0)
+            hilo.join(timeout=SHUTDOWN_TIMEOUT_SEC)
         if node is not None:
             executor.remove_node(node)
             node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
 if __name__ == '__main__':
     main()

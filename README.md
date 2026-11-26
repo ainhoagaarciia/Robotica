@@ -1,3 +1,67 @@
+# Práctica 1: extracción y análisis de datos cinemáticos del UR3e con ROS 2
+
+Autores: Ainhoa García Puebla y Xabier Unzilla.
+
+El nodo `capturar_trayectorias` (paquete `practica1_cinematica`) mueve el UR3e
+simulado con MoveIt y, mientras se mueve, lee `/joint_states` para obtener la
+evolución temporal de la posición, la velocidad y la aceleración de cada
+articulación.
+
+## Qué hace
+
+| Requisito | Implementación |
+|---|---|
+| Suscriptor de ROS 2 al estado articular | Suscripción a `/joint_states` (`sensor_msgs/JointState`) en `CapturadorTrayectorias` |
+| Tres trayectorias: Joint, Lineal y Circular | `joint`: objetivo articular planificado con `move_action`. `lineal`: desplazamiento cartesiano de 1 cm (`compute_cartesian_path`). `circular`: circunferencia de 1 cm de radio con 32 puntos cartesianos |
+| Posición, velocidad y aceleración con marca de tiempo, por trayectoria | Un CSV por trayectoria en `~/ros_workspace/datos_trayectorias/` (columnas `trayectoria, tiempo_s, fuente_tiempo, articulacion, posicion_rad, velocidad_rad_s, aceleracion_rad_s2`). El tiempo es el `header.stamp` del mensaje, o el reloj de ROS si llega a cero. La aceleración se calcula por diferencias finitas de la velocidad |
+| Opcional: mensaje personalizado | `robotica_msgs/msg/JointMotion.msg`, publicado en `/joint_motion` con posición, velocidad y aceleración de una articulación en un solo mensaje |
+| Opcional: ingesta inteligente | Solo se guardan y publican muestras cuando alguna articulación supera el umbral de velocidad `MOVEMENT_VELOCITY_THRESHOLD_RAD_S`; los periodos estáticos se ignoran |
+
+## Cómo ejecutarlo
+
+Dentro del contenedor (ver «Inicio rápido» más abajo):
+
+```bash
+cd /home/laboratorio/ros_workspace
+colcon build --symlink-install --packages-select robotica_msgs practica1_cinematica
+source install/setup.bash
+```
+
+Terminal 1, simulación del robot:
+
+```bash
+ros2 launch launcher_robots_lab_robotica sim_203.launch.py
+```
+
+Terminal 2, captura de las tres trayectorias:
+
+```bash
+source /home/laboratorio/ros_workspace/install/setup.bash
+ros2 run practica1_cinematica capturar_trayectorias
+```
+
+Opcional, ver los mensajes personalizados mientras se mueve el robot:
+
+```bash
+ros2 topic echo /joint_motion robotica_msgs/msg/JointMotion
+```
+
+Al terminar, el nodo deja tres ficheros `<fecha>_joint.csv`, `<fecha>_lineal.csv`
+y `<fecha>_circular.csv` en `ros_workspace/datos_trayectorias/` (carpeta
+ignorada por Git).
+
+## Estructura
+
+```
+ros_workspace/src/
+├── practica1_cinematica/           # paquete de la práctica (ament_python)
+│   └── practica1_cinematica/capturar_trayectorias.py
+└── robotica_msgs/                  # mensaje personalizado (ament_cmake)
+    └── msg/JointMotion.msg
+```
+
+---
+
 # Robótica y Automatización Inteligente - Entorno de desarrollo
 
 Este repositorio proporciona un entorno de trabajo basado en ROS 2 Jazzy (Robot Operating System) para la asignatura de Robótica y Automatización Inteligente del Máster de Computación y Sistemas Inteligentes en la Universidad de Deusto. El entorno está empaquetado en contenedores Docker para asegurar la portabilidad y facilidad de uso.

@@ -3,8 +3,9 @@
 <package format="3">
   <name>robotica_msgs</name>
   <version>0.1.0</version>
-  <description>Mensajes personalizados para las practicas de robotica.</description>
-  <maintainer email="ignacio@todo.todo">ignacio</maintainer>
+  <description>Mensajes personalizados para las practicas de robotica (JointMotion: posicion, velocidad y aceleracion articular).</description>
+  <maintainer email="agarciapuebla@gmail.com">Ainhoa Garcia Puebla</maintainer>
+  <maintainer email="xabierunzilla@gmail.com">Xabier Unzilla</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
