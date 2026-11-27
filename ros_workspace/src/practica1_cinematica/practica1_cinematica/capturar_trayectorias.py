@@ -2,18 +2,17 @@
 
 """Nodo ROS 2 para ejecutar trayectorias y registrar estados articulares."""
 import copy
-import csv
-from datetime import datetime
 import math
-from pathlib import Path
 import threading
 import time
-from typing import Any, TypedDict
+from typing import Any
 
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes, RobotTrajectory
 from moveit_msgs.srv import GetCartesianPath
+from practica1_cinematica.almacenamiento import guardar_csv, MuestraArticular
+from practica1_cinematica.cinematica import EstadoArticular, EstimadorCinematico, hay_movimiento
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
@@ -22,6 +21,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from robotica_msgs.msg import JointMotion
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformListener
 
 JOINTS = [
@@ -59,34 +59,32 @@ ACCELERATION_SCALE = 0.1
 JOINT_GOAL_TOLERANCE_RAD = 0.01
 CARTESIAN_MAX_STEP_M = 0.001
 CARTESIAN_MIN_FRACTION = 0.999
-LINEAR_OFFSET_M = 0.01
-CIRCLE_RADIUS_M = 0.01
-CIRCLE_POINT_COUNT = 32
+# Tamaños de los recorridos cartesianos, de mayor a menor. Se prueba primero el
+# más grande (datos más representativos) y, si MoveIt no lo completa por
+# alcance o colisión, el siguiente; 1 cm es el valor ya validado en simulación.
+LINEAR_OFFSETS_M = (0.10, 0.05, 0.01)
+CIRCLE_RADII_M = (0.05, 0.03, 0.01)
+# La circunferencia se envía como un polígono de waypoints. MoveIt frena en
+# cada vértice, así que con pocos puntos (p. ej. 32) la velocidad oscila una
+# vez por lado. Con 360 puntos (1° por lado) el giro en cada vértice es mínimo
+# y el movimiento es continuo.
+CIRCLE_POINT_COUNT = 360
 MOVEMENT_VELOCITY_THRESHOLD_RAD_S = 0.001
-MOVEMENT_POSITION_THRESHOLD_RAD = 1e-05
+# Ventana del ajuste cuadrático que estima velocidad y aceleración. Con 0,1 s
+# (unas 50 muestras a 500 Hz) el ruido de la velocidad baja unas 15 veces
+# respecto a la publicada en /joint_states, a cambio de suavizar los cambios
+# de aceleración más rápidos que ese intervalo.
+KINEMATIC_WINDOW_SEC = 0.1
+# Posturas de referencia para el movimiento articular, con la herramienta hacia
+# abajo: la de trabajo (brazo plegado) y otra girada 45° en la base y con el
+# brazo más elevado. Se elige la más alejada del estado actual.
 INITIAL_JOINT_TARGET_RAD = [0.0, -math.pi / 2, -math.pi / 2, -math.pi / 2, math.pi / 2, 0.0]
-CSV_COLUMNS = [
-    'trayectoria',
-    'tiempo_s',
-    'fuente_tiempo',
-    'articulacion',
-    'posicion_rad',
-    'velocidad_rad_s',
-    'aceleracion_rad_s2',
+ALTERNATIVE_JOINT_TARGET_RAD = [
+    math.pi / 4, -math.pi / 3, -2 * math.pi / 3, -math.pi / 2, math.pi / 2, 0.0,
 ]
-
-
-class MuestraArticular(TypedDict):
-    """Fila de datos capturada para una articulacion y una marca temporal."""
-
-    trayectoria: str
-    tiempo_s: float
-    fuente_tiempo: str
-    articulacion: str
-    posicion_rad: float
-    velocidad_rad_s: float | None
-    aceleracion_rad_s2: float | None
-
+JOINT_TARGETS_RAD = (INITIAL_JOINT_TARGET_RAD, ALTERNATIVE_JOINT_TARGET_RAD)
+CARTESIAN_AXES = ('x', 'y', 'z')
+CIRCLE_PLANES = (('x', 'y'), ('x', 'z'), ('y', 'z'))
 
 # Descripción legible de una ruta cartesiana y sus poses objetivo.
 RutaCartesiana = tuple[str, list[Pose]]
@@ -105,16 +103,22 @@ class CapturadorTrayectorias(Node):
     def __init__(self) -> None:
         """Prepara la captura articular y las acciones de MoveIt."""
         super().__init__('capturador_trayectorias')
+        # El callback del suscriptor corre en el hilo del executor y el resto
+        # del nodo en el hilo principal: el lock protege el estado compartido.
         self._lock = threading.Lock()
-        self._estado: dict[str, float] = {}
+        self._posiciones: dict[str, float] = {}
         self._capturando = False
         self._trayectoria = ''
         self._muestras: list[MuestraArticular] = []
-        self._velocidad_anterior: dict[str, tuple[float, float]] = {}
-        self._estado_anterior: dict[str, tuple[float, float]] = {}
+        # Un estimador por articulación. Su historial no se reinicia entre
+        # trayectorias: el robot queda parado más tiempo que la ventana de
+        # ajuste, así que nunca se mezclan muestras de dos movimientos.
+        self._estimadores = {
+            nombre: EstimadorCinematico(KINEMATIC_WINDOW_SEC) for nombre in JOINTS
+        }
         self.create_subscription(
             JointState, JOINT_STATES_TOPIC, self._al_recibir_estado, MESSAGE_QUEUE_SIZE)
-        # Publica cada muestra capturada durante el movimiento como JointMotion.
+        # Publica cada instante capturado durante el movimiento como JointMotion.
         self._publicador_movimiento = self.create_publisher(
             JointMotion, JOINT_MOTION_TOPIC, MESSAGE_QUEUE_SIZE)
         self._move_group = ActionClient(self, MoveGroup, MOVE_GROUP_ACTION)
@@ -135,104 +139,100 @@ class CapturadorTrayectorias(Node):
         limite = time.monotonic() + STATE_WAIT_TIMEOUT_SEC
         while time.monotonic() < limite:
             with self._lock:
-                if all((nombre in self._estado for nombre in JOINTS)):
+                if all(nombre in self._posiciones for nombre in JOINTS):
                     return
             time.sleep(STATE_POLL_INTERVAL_SEC)
         raise RuntimeError('No llegaron todas las articulaciones por /joint_states.')
 
+    # ------------------------------------------------------------------
+    # Suscriptor: cálculo cinemático, ingesta inteligente y publicación
+    # ------------------------------------------------------------------
+
     def _al_recibir_estado(self, msg: JointState) -> None:
-        """Publica y guarda muestras solo mientras detecta movimiento."""
-        tiempo_ns = msg.header.stamp.sec * NANOSECONDS_PER_SECOND + msg.header.stamp.nanosec
-        fuente_tiempo = 'joint_states.header.stamp'
-        # Cabecera de los mensajes JointMotion: la misma marca de tiempo
-        # que se guarda en el CSV, para que ambos datos sean comparables.
-        sello_tiempo = copy.deepcopy(msg.header)
-        if tiempo_ns == 0:
-            sello_tiempo.stamp = self.get_clock().now().to_msg()
-            tiempo_ns = (sello_tiempo.stamp.sec * NANOSECONDS_PER_SECOND
-                         + sello_tiempo.stamp.nanosec)
-            fuente_tiempo = 'reloj_ros'
-        tiempo_s = tiempo_ns / NANOSECONDS_PER_SECOND
-        articulaciones: list[tuple[str, float, float | None, float | None]] = []
-        muestras_movimiento: list[JointMotion] = []
+        """Actualiza la cinemática y, si el robot se mueve, guarda y publica la muestra."""
+        cabecera, tiempo_s, fuente_tiempo = self._marca_temporal(msg)
         with self._lock:
-            hay_movimiento = False
-            for indice, nombre in enumerate(msg.name):
-                if nombre not in JOINTS or indice >= len(msg.position):
-                    continue
-                posicion = msg.position[indice]
-                self._estado[nombre] = posicion
-                anterior = self._estado_anterior.get(nombre)
-                velocidad_estimada: float | None = None
-                aceleracion: float | None = None
-                if anterior is not None:
-                    tiempo_anterior, posicion_anterior = anterior
-                    dt = tiempo_s - tiempo_anterior
-                    if dt > 0:
-                        desplazamiento = posicion - posicion_anterior
-                        if abs(desplazamiento) > MOVEMENT_POSITION_THRESHOLD_RAD:
-                            velocidad_estimada = desplazamiento / dt
-                velocidad_mensaje = msg.velocity[indice] if indice < len(msg.velocity) else None
-                velocidad = velocidad_mensaje
-                # Si el simulador no publica velocidad (o la publica a cero),
-                # se usa la estimada por diferencias finitas de posición.
-                velocidad_casi_nula = (
-                    velocidad is not None
-                    and abs(velocidad) <= MOVEMENT_VELOCITY_THRESHOLD_RAD_S
-                )
-                if velocidad is None or (velocidad_casi_nula and velocidad_estimada is not None):
-                    velocidad = velocidad_estimada
-                articulacion_en_movimiento = (
-                    velocidad is not None
-                    and abs(velocidad) > MOVEMENT_VELOCITY_THRESHOLD_RAD_S
-                )
-                hay_movimiento = hay_movimiento or articulacion_en_movimiento
-                velocidad_previa = self._velocidad_anterior.get(nombre)
-                if velocidad is not None and velocidad_previa is not None:
-                    tiempo_velocidad_anterior, valor_velocidad_anterior = velocidad_previa
-                    dt_velocidad = tiempo_s - tiempo_velocidad_anterior
-                    if dt_velocidad > 0:
-                        aceleracion = (velocidad - valor_velocidad_anterior) / dt_velocidad
-                self._estado_anterior[nombre] = (tiempo_s, posicion)
-                if velocidad is not None:
-                    self._velocidad_anterior[nombre] = (tiempo_s, velocidad)
-                else:
-                    self._velocidad_anterior.pop(nombre, None)
-                articulaciones.append((nombre, posicion, velocidad, aceleracion))
-            if not self._capturando or not hay_movimiento:
+            estados = self._actualizar_cinematica(msg, tiempo_s)
+            # Ingesta inteligente: los instantes con el robot parado se descartan.
+            if not self._capturando or not hay_movimiento(
+                    estados, MOVEMENT_VELOCITY_THRESHOLD_RAD_S):
                 return
-            for nombre, posicion, velocidad, aceleracion in articulaciones:
-                self._muestras.append({
-                    'trayectoria': self._trayectoria,
-                    'tiempo_s': tiempo_s,
-                    'fuente_tiempo': fuente_tiempo,
-                    'articulacion': nombre,
-                    'posicion_rad': posicion,
-                    'velocidad_rad_s': velocidad,
-                    'aceleracion_rad_s2': aceleracion,
-                })
-                muestra = JointMotion()
-                muestra.header = copy.deepcopy(sello_tiempo)
-                muestra.trajectory = self._trayectoria
-                muestra.joint_name = nombre
-                muestra.position_rad = posicion
-                # Los campos float64 del mensaje no admiten None: se publica
-                # 0.0 y, para la aceleración, acceleration_valid indica si el
-                # valor es real o si aún no había una muestra anterior.
-                muestra.velocity_rad_s = velocidad if velocidad is not None else 0.0
-                muestra.acceleration_rad_s2 = aceleracion if aceleracion is not None else 0.0
-                muestra.acceleration_valid = aceleracion is not None
-                muestras_movimiento.append(muestra)
+            self._guardar_muestras(estados, tiempo_s, fuente_tiempo)
+            trayectoria = self._trayectoria
         # Se publica fuera del lock para no bloquear la recepción de estados.
-        for muestra in muestras_movimiento:
-            self._publicador_movimiento.publish(muestra)
+        self._publicar_movimiento(cabecera, trayectoria, estados)
+
+    def _marca_temporal(self, msg: JointState) -> tuple[Header, float, str]:
+        """
+        Devuelve la cabecera, el tiempo en segundos y su origen para una muestra.
+
+        Se usa el sello del propio ``JointState``; si llega a cero (algunos
+        publicadores no lo rellenan) se recurre al reloj del nodo.
+        """
+        cabecera = copy.deepcopy(msg.header)
+        fuente_tiempo = 'joint_states.header.stamp'
+        if cabecera.stamp.sec == 0 and cabecera.stamp.nanosec == 0:
+            cabecera.stamp = self.get_clock().now().to_msg()
+            fuente_tiempo = 'reloj_ros'
+        tiempo_ns = cabecera.stamp.sec * NANOSECONDS_PER_SECOND + cabecera.stamp.nanosec
+        return cabecera, tiempo_ns / NANOSECONDS_PER_SECOND, fuente_tiempo
+
+    def _actualizar_cinematica(self, msg: JointState, tiempo_s: float) -> list[EstadoArticular]:
+        """Calcula velocidad y aceleración de cada articulación del brazo en el mensaje."""
+        estados: list[EstadoArticular] = []
+        for indice, nombre in enumerate(msg.name):
+            # /joint_states también incluye la pinza: solo interesan las 6 del brazo.
+            if nombre not in self._estimadores or indice >= len(msg.position):
+                continue
+            posicion = msg.position[indice]
+            velocidad_medida = msg.velocity[indice] if indice < len(msg.velocity) else None
+            velocidad, aceleracion = self._estimadores[nombre].actualizar(
+                tiempo_s, posicion, velocidad_medida)
+            self._posiciones[nombre] = posicion
+            estados.append(EstadoArticular(nombre, posicion, velocidad, aceleracion))
+        return estados
+
+    def _guardar_muestras(
+        self,
+        estados: list[EstadoArticular],
+        tiempo_s: float,
+        fuente_tiempo: str,
+    ) -> None:
+        """Añade al buffer de la trayectoria actual una fila por articulación."""
+        for estado in estados:
+            self._muestras.append({
+                'trayectoria': self._trayectoria,
+                'tiempo_s': tiempo_s,
+                'fuente_tiempo': fuente_tiempo,
+                'articulacion': estado.nombre,
+                'posicion_rad': estado.posicion_rad,
+                'velocidad_rad_s': estado.velocidad_rad_s,
+                'aceleracion_rad_s2': estado.aceleracion_rad_s2,
+            })
+
+    def _publicar_movimiento(
+        self,
+        cabecera: Header,
+        trayectoria: str,
+        estados: list[EstadoArticular],
+    ) -> None:
+        """Publica en un único JointMotion la cinemática de todas las articulaciones."""
+        mensaje = JointMotion()
+        mensaje.header = cabecera
+        mensaje.trajectory = trayectoria
+        mensaje.joint_names = [estado.nombre for estado in estados]
+        mensaje.positions_rad = [estado.posicion_rad for estado in estados]
+        mensaje.velocities_rad_s = [_valor_o_cero(e.velocidad_rad_s) for e in estados]
+        mensaje.accelerations_rad_s2 = [_valor_o_cero(e.aceleracion_rad_s2) for e in estados]
+        mensaje.velocity_valid = [e.velocidad_rad_s is not None for e in estados]
+        mensaje.acceleration_valid = [e.aceleracion_rad_s2 is not None for e in estados]
+        self._publicador_movimiento.publish(mensaje)
 
     def _iniciar_captura(self, nombre: str) -> None:
-        """Prepara las muestras y reinicia el cálculo de aceleraciones."""
+        """Vacía el buffer de muestras y activa la captura de una trayectoria."""
         with self._lock:
             self._trayectoria = nombre
             self._muestras = []
-            self._velocidad_anterior = {}
             self._capturando = True
 
     def _terminar_captura(self) -> list[MuestraArticular]:
@@ -241,9 +241,18 @@ class CapturadorTrayectorias(Node):
             self._capturando = False
             return list(self._muestras)
 
+    # ------------------------------------------------------------------
+    # Planificación y ejecución con MoveIt
+    # ------------------------------------------------------------------
+
     @staticmethod
     def _esperar(future: Any) -> Any:
-        """Espera una operacion ROS sin bloquear el executor de callbacks."""
+        """
+        Espera una operacion ROS sin bloquear el executor de callbacks.
+
+        El executor gira en otro hilo, así que basta con sondear el future;
+        usar ``spin_until_future_complete`` aquí competiría con ese hilo.
+        """
         while not future.done():
             time.sleep(FUTURE_POLL_INTERVAL_SEC)
         return future.result()
@@ -305,7 +314,8 @@ class CapturadorTrayectorias(Node):
         peticion.start_state.joint_state.header.stamp = self.get_clock().now().to_msg()
         with self._lock:
             peticion.start_state.joint_state.name = list(JOINTS)
-            peticion.start_state.joint_state.position = [self._estado[nombre] for nombre in JOINTS]
+            peticion.start_state.joint_state.position = [
+                self._posiciones[nombre] for nombre in JOINTS]
         peticion.start_state.is_diff = True
         peticion.group_name = PLANNING_GROUP
         peticion.link_name = END_EFFECTOR_LINK
@@ -350,71 +360,91 @@ class CapturadorTrayectorias(Node):
                     f'código MoveIt {resultado.error_code.val}.')
             time.sleep(TRAJECTORY_SETTLE_TIME_SEC)
         finally:
+            # Margen para recibir los últimos /joint_states antes de cerrar el CSV.
             time.sleep(CAPTURE_SETTLE_TIME_SEC)
             muestras = self._terminar_captura()
-            self._guardar_csv(nombre, muestras)
+            ruta = guardar_csv(nombre, muestras)
+            self.get_logger().info(f'Datos guardados: {ruta} ({len(muestras)} filas)')
         self.get_logger().info(f'Trayectoria «{nombre}» completada.')
 
+    # ------------------------------------------------------------------
+    # Definición de las tres trayectorias
+    # ------------------------------------------------------------------
+
+    def _elegir_objetivo_articular(self) -> list[float]:
+        """
+        Elige, entre las dos posturas de referencia, la más alejada del robot.
+
+        Al repetir la práctica sin reiniciar la simulación el brazo suele estar
+        cerca de la postura inicial; moverlo hacia ella daría un movimiento
+        de pocos centésimos de radián. Con la más lejana el movimiento
+        articular siempre es amplio. La distancia es el mayor giro que tendría
+        que hacer cualquiera de las articulaciones.
+        """
+        with self._lock:
+            actual = [self._posiciones[nombre] for nombre in JOINTS]
+
+        def distancia(objetivo: list[float]) -> float:
+            return max(abs(valor - meta) for valor, meta in zip(actual, objetivo))
+
+        return list(max(JOINT_TARGETS_RAD, key=distancia))
+
     @staticmethod
-    def _guardar_csv(nombre: str, muestras: list[MuestraArticular]) -> None:
-        """Escribe solo las muestras de movimiento en un CSV independiente."""
-        carpeta = Path.home() / 'ros_workspace' / 'datos_trayectorias'
-        carpeta.mkdir(parents=True, exist_ok=True)
-        marca_tiempo = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        ruta = carpeta / f'{marca_tiempo}_{nombre}.csv'
-        with ruta.open('w', newline='', encoding='utf-8') as archivo:
-            escritor = csv.DictWriter(archivo, fieldnames=CSV_COLUMNS)
-            escritor.writeheader()
-            escritor.writerows(muestras)
-        print(f'Datos guardados: {ruta} ({len(muestras)} filas)')
+    def _rutas_lineales(pose: Pose) -> list[RutaCartesiana]:
+        """Genera desplazamientos rectos por cada eje y sentido, de mayor a menor."""
+        rutas: list[RutaCartesiana] = []
+        for desplazamiento in LINEAR_OFFSETS_M:
+            for eje in CARTESIAN_AXES:
+                for sentido in (-1.0, 1.0):
+                    destino = copy.deepcopy(pose)
+                    valor = getattr(pose.position, eje) + sentido * desplazamiento
+                    setattr(destino.position, eje, valor)
+                    rutas.append((f'lineal {eje} {sentido * desplazamiento:+.3f} m', [destino]))
+        return rutas
+
+    @staticmethod
+    def _rutas_circulares(pose: Pose) -> list[RutaCartesiana]:
+        """
+        Genera circunferencias que empiezan y acaban en la pose actual.
+
+        El centro se desplaza un radio en el primer eje del plano, de modo que
+        el ángulo ``pi`` corresponde al punto de partida y el recorrido es una
+        vuelta completa sin saltos.
+        """
+        rutas: list[RutaCartesiana] = []
+        for radio in CIRCLE_RADII_M:
+            for eje_a, eje_b in CIRCLE_PLANES:
+                centro_a = getattr(pose.position, eje_a) + radio
+                centro_b = getattr(pose.position, eje_b)
+                puntos: list[Pose] = []
+                for indice in range(1, CIRCLE_POINT_COUNT + 1):
+                    angulo = math.pi + 2.0 * math.pi * indice / CIRCLE_POINT_COUNT
+                    punto = copy.deepcopy(pose)
+                    setattr(punto.position, eje_a, centro_a + radio * math.cos(angulo))
+                    setattr(punto.position, eje_b, centro_b + radio * math.sin(angulo))
+                    puntos.append(punto)
+                plano = f'{eje_a.upper()}{eje_b.upper()}'
+                rutas.append((f'circular plano {plano} r={radio:.3f} m', puntos))
+        return rutas
 
     def ejecutar_practica(self) -> None:
-        """Ejecuta y captura Joint, Lineal y Circular."""
+        """Ejecuta y captura, en este orden, las trayectorias Joint, Lineal y Circular."""
         self.get_logger().info('Planificando movimiento articular...')
-        objetivo = list(INITIAL_JOINT_TARGET_RAD)
-        plan_articular = self._planificar_articulaciones(objetivo)
+        plan_articular = self._planificar_articulaciones(self._elegir_objetivo_articular())
         self._ejecutar_y_guardar('joint', plan_articular)
-        pose = self._pose_actual()
-        lineales: list[RutaCartesiana] = []
-        for eje in ('x', 'y', 'z'):
-            for sentido in (-1.0, 1.0):
-                destino = copy.deepcopy(pose)
-                desplazado = getattr(pose.position, eje) + sentido * LINEAR_OFFSET_M
-                setattr(destino.position, eje, desplazado)
-                descripcion = f'{eje} {sentido * LINEAR_OFFSET_M:.3f} m'
-                lineales.append((descripcion, [destino]))
-        plan_lineal = self._planificar_cartesiana(lineales)
+
+        self.get_logger().info('Planificando movimiento lineal...')
+        plan_lineal = self._planificar_cartesiana(self._rutas_lineales(self._pose_actual()))
         self._ejecutar_y_guardar('lineal', plan_lineal)
 
-        # Dibujamos una circunferencia de 1 cm mediante 32 puntos cartesianos.
-        pose = self._pose_actual()
-        radio = CIRCLE_RADIUS_M
-        circulares: list[RutaCartesiana] = []
-        for eje_a, eje_b, descripcion in (
-            ('x', 'y', 'plano XY'),
-            ('x', 'z', 'plano XZ'),
-            ('y', 'z', 'plano YZ'),
-        ):
-            centro_a = getattr(pose.position, eje_a) + radio
-            puntos: list[Pose] = []
-            for indice in range(1, CIRCLE_POINT_COUNT + 1):
-                angulo = math.pi + 2.0 * math.pi * indice / CIRCLE_POINT_COUNT
-                punto = copy.deepcopy(pose)
-                setattr(
-                    punto.position,
-                    eje_a,
-                    centro_a + radio * math.cos(angulo),
-                )
-                setattr(
-                    punto.position,
-                    eje_b,
-                    getattr(pose.position, eje_b) + radio * math.sin(angulo),
-                )
-                puntos.append(punto)
-            circulares.append((descripcion, puntos))
-
-        plan_circular = self._planificar_cartesiana(circulares)
+        self.get_logger().info('Planificando movimiento circular...')
+        plan_circular = self._planificar_cartesiana(self._rutas_circulares(self._pose_actual()))
         self._ejecutar_y_guardar('circular', plan_circular)
+
+
+def _valor_o_cero(valor: float | None) -> float:
+    """Convierte ``None`` en 0.0 para los campos float64 del mensaje."""
+    return 0.0 if valor is None else valor
 
 
 def main(args: list[str] | None = None) -> None:
@@ -426,6 +456,8 @@ def main(args: list[str] | None = None) -> None:
     try:
         node = CapturadorTrayectorias()
         executor.add_node(node)
+        # El executor procesa los callbacks en segundo plano mientras el hilo
+        # principal espera a MoveIt de forma secuencial.
         hilo = threading.Thread(target=executor.spin, daemon=True)
         hilo.start()
         node.esperar_estado_inicial()

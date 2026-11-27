@@ -12,10 +12,32 @@ articulación.
 | Requisito | Implementación |
 |---|---|
 | Suscriptor de ROS 2 al estado articular | Suscripción a `/joint_states` (`sensor_msgs/JointState`) en `CapturadorTrayectorias` |
-| Tres trayectorias: Joint, Lineal y Circular | `joint`: objetivo articular planificado con `move_action`. `lineal`: desplazamiento cartesiano de 1 cm (`compute_cartesian_path`). `circular`: circunferencia de 1 cm de radio con 32 puntos cartesianos |
-| Posición, velocidad y aceleración con marca de tiempo, por trayectoria | Un CSV por trayectoria en `~/ros_workspace/datos_trayectorias/` (columnas `trayectoria, tiempo_s, fuente_tiempo, articulacion, posicion_rad, velocidad_rad_s, aceleracion_rad_s2`). El tiempo es el `header.stamp` del mensaje, o el reloj de ROS si llega a cero. La aceleración se calcula por diferencias finitas de la velocidad |
-| Opcional: mensaje personalizado | `robotica_msgs/msg/JointMotion.msg`, publicado en `/joint_motion` con posición, velocidad y aceleración de una articulación en un solo mensaje |
-| Opcional: ingesta inteligente | Solo se guardan y publican muestras cuando alguna articulación supera el umbral de velocidad `MOVEMENT_VELOCITY_THRESHOLD_RAD_S`; los periodos estáticos se ignoran |
+| Tres trayectorias: Joint, Lineal y Circular | `joint`: objetivo articular planificado con `move_action`; de dos posturas de referencia se elige la más alejada del estado actual, para que el movimiento siempre sea amplio. `lineal`: recta cartesiana de 10 cm. `circular`: circunferencia cartesiana de 5 cm de radio definida con 360 puntos (con pocos puntos MoveIt frena en cada vértice y la velocidad oscila). Las dos cartesianas se planifican con `compute_cartesian_path`; si MoveIt no puede completar el tamaño grande por alcance o colisión, prueba otros ejes o planos y tamaños menores (5 cm/1 cm y 3 cm/1 cm) |
+| Posición, velocidad y aceleración con marca de tiempo, por trayectoria | Un CSV por trayectoria en `~/ros_workspace/datos_trayectorias/`. El tiempo es el `header.stamp` del `JointState`, o el reloj de ROS si llega a cero. Velocidad y aceleración se estiman como se explica en el apartado siguiente |
+| Opcional: mensaje personalizado | `robotica_msgs/msg/JointMotion.msg`: en **un solo mensaje** van la posición, la velocidad y la aceleración de las 6 articulaciones en un instante. Se publica en `/joint_motion` |
+| Opcional: ingesta inteligente | Solo se guardan y publican muestras cuando alguna articulación supera `MOVEMENT_VELOCITY_THRESHOLD_RAD_S` (0,001 rad/s); los periodos con el robot parado se descartan |
+
+## Cálculo de velocidad y aceleración
+
+`/joint_states` llega a unos 500 Hz y sus marcas de tiempo varían unas
+décimas de milisegundo entre muestras. Por eso derivar muestra a muestra
+(`Δposición / Δtiempo`) da una velocidad con mucho ruido (desviación de
+~0,04 rad/s en un tramo a velocidad constante) y una aceleración que es casi
+solo ruido (picos de cientos de rad/s²).
+
+`EstimadorCinematico` (`cinematica.py`) ajusta, por mínimos cuadrados, una
+parábola `p(u) = c0 + c1·u + c2·u²` a las posiciones de los últimos 0,1 s, con
+`u` el tiempo relativo a la muestra actual. En `u = 0`:
+
+- velocidad = `c1`
+- aceleración = `2·c2`
+
+Es un filtro de Savitzky-Golay causal que admite muestreo no uniforme. Con los
+datos reales de la simulación reduce el ruido de la velocidad unas 15 veces
+(de 0,038 a 0,0025 rad/s) y deja la aceleración en el orden de 0,05 rad/s² en
+los tramos de velocidad constante. Para un movimiento uniformemente acelerado
+el resultado es exacto. El precio es que los cambios de aceleración más
+rápidos que 0,1 s se suavizan (`KINEMATIC_WINDOW_SEC`).
 
 ## Cómo ejecutarlo
 
@@ -23,6 +45,7 @@ Dentro del contenedor (ver «Inicio rápido» más abajo):
 
 ```bash
 cd /home/laboratorio/ros_workspace
+rosdep install --from-paths src --ignore-src -r -y
 colcon build --symlink-install --packages-select robotica_msgs practica1_cinematica
 source install/setup.bash
 ```
@@ -40,23 +63,87 @@ source /home/laboratorio/ros_workspace/install/setup.bash
 ros2 run practica1_cinematica capturar_trayectorias
 ```
 
-Opcional, ver los mensajes personalizados mientras se mueve el robot:
+Opcional, en una tercera terminal, ver los mensajes personalizados mientras se mueve el robot:
 
 ```bash
-ros2 topic echo /joint_motion robotica_msgs/msg/JointMotion
+ros2 topic echo /joint_motion
 ```
 
 Al terminar, el nodo deja tres ficheros `<fecha>_joint.csv`, `<fecha>_lineal.csv`
 y `<fecha>_circular.csv` en `ros_workspace/datos_trayectorias/` (carpeta
-ignorada por Git).
+ignorada por Git), con las columnas:
+
+| Columna | Contenido |
+|---|---|
+| `trayectoria` | `joint`, `lineal` o `circular` |
+| `tiempo_s` | marca de tiempo de la muestra en segundos |
+| `fuente_tiempo` | `joint_states.header.stamp` o `reloj_ros` |
+| `articulacion` | nombre de la articulación |
+| `posicion_rad` | posición articular |
+| `velocidad_rad_s` | velocidad estimada |
+| `aceleracion_rad_s2` | aceleración estimada |
+
+## Análisis de los datos
+
+```bash
+ros2 run practica1_cinematica analizar_trayectorias
+```
+
+Toma el último CSV de cada trayectoria e imprime, para cada articulación, el
+número de muestras, la duración, el recorrido y la velocidad y la aceleración
+máximas. Además guarda en `datos_trayectorias/graficas/` una figura por
+trayectoria con la posición, la velocidad y la aceleración frente al tiempo.
+Admite `--carpeta <ruta>` y `--sin-graficas`.
+
+## Resultados
+
+Gráficas generadas con `analizar_trayectorias` a partir de una ejecución real
+en la simulación (`sim_203`). Las tres trayectorias se completaron con los
+tamaños grandes (recta de 10 cm en X y circunferencia de 5 cm de radio).
+
+**Joint**: perfil trapezoidal típico de MoveIt, con aceleración constante,
+crucero a velocidad constante (aceleración ≈ 0) y deceleración. Todas las
+articulaciones empiezan y terminan a la vez.
+
+![Trayectoria joint](docs/graficas/joint.png)
+
+**Lineal**: para que el efector siga una recta, las velocidades articulares
+no son constantes; la aceleración cambia por tramos según la
+parametrización temporal de la ruta cartesiana.
+
+![Trayectoria lineal](docs/graficas/lineal.png)
+
+**Circular**: las posiciones de la base, el hombro y el codo describen curvas
+aproximadamente sinusoidales y desfasadas, como corresponde a una
+circunferencia en el espacio cartesiano. Las pequeñas oscilaciones hacia los
+4 s están en las propias posiciones del robot (el estimador solo usa
+posiciones), así que son movimiento real ejecutado por el controlador y no
+ruido del cálculo.
+
+![Trayectoria circular](docs/graficas/circular.png)
+
+## Pruebas
+
+La lógica numérica y la de ficheros no dependen de ROS, así que se prueban con
+pytest. Los linters de ROS (`flake8`, `pep257`) van en el mismo paquete:
+
+```bash
+cd /home/laboratorio/ros_workspace
+colcon test --packages-select practica1_cinematica && colcon test-result --verbose
+```
 
 ## Estructura
 
 ```
 ros_workspace/src/
-├── practica1_cinematica/           # paquete de la práctica (ament_python)
-│   └── practica1_cinematica/capturar_trayectorias.py
-└── robotica_msgs/                  # mensaje personalizado (ament_cmake)
+├── practica1_cinematica/                 # paquete de la práctica (ament_python)
+│   ├── practica1_cinematica/
+│   │   ├── capturar_trayectorias.py      # nodo ROS 2: MoveIt, suscriptor y publicador
+│   │   ├── cinematica.py                 # estimación de velocidad y aceleración
+│   │   ├── almacenamiento.py             # lectura y escritura de los CSV
+│   │   └── analizar_trayectorias.py      # resumen y gráficas de los CSV
+│   └── test/                             # pytest + linters de ROS 2
+└── robotica_msgs/                        # mensaje personalizado (ament_cmake)
     └── msg/JointMotion.msg
 ```
 

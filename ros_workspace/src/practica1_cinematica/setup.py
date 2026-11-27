@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'capturar_trayectorias = practica1_cinematica.capturar_trayectorias:main',
+            'analizar_trayectorias = practica1_cinematica.analizar_trayectorias:main',
         ],
     },
 )
