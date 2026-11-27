@@ -13,7 +13,7 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='Ainhoa Garcia Puebla, Xabier Unzilla',
+    maintainer='Ainhoa Garcia Puebla, Xabier Unzilla Higuero',
     maintainer_email='agarciapuebla@gmail.com',
     description=(
         'Captura de posicion, velocidad y aceleracion articular del UR3e '

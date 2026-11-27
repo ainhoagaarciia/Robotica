@@ -1,6 +1,6 @@
 # Práctica 1: extracción y análisis de datos cinemáticos del UR3e con ROS 2
 
-Autores: Ainhoa García Puebla y Xabier Unzilla.
+Autores: Ainhoa García Puebla y Xabier Unzilla Higuero.
 
 El nodo `capturar_trayectorias` (paquete `practica1_cinematica`) mueve el UR3e
 simulado con MoveIt y, mientras se mueve, lee `/joint_states` para obtener la

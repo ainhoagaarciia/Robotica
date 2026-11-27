@@ -5,7 +5,7 @@
   <version>1.0.0</version>
   <description>Captura de posicion, velocidad y aceleracion articular del UR3e en trayectorias Joint, Lineal y Circular (Practica 1).</description>
   <maintainer email="agarciapuebla@gmail.com">Ainhoa Garcia Puebla</maintainer>
-  <maintainer email="xabierunzilla@gmail.com">Xabier Unzilla</maintainer>
+  <maintainer email="xabierunzilla@gmail.com">Xabier Unzilla Higuero</maintainer>
   <license>Apache-2.0</license>
 
   <depend>rclpy</depend>
