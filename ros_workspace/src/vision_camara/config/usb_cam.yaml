@@ -14,5 +14,6 @@ usb_cam:
     pixel_format: "yuyv"
     io_method: "mmap"
 
-    # Calibracion pendiente
-    camera_info_url: ""
+    # Calibracion obtenida con camera_calibration: usb_cam la publica en
+    # /camera_info junto a cada imagen
+    camera_info_url: "package://vision_camara/config/calibracion.yaml"

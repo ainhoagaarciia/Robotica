@@ -19,9 +19,11 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='laboratorio',
-    maintainer_email='laboratorio@todo.todo',
-    description='TODO: Package description',
+    maintainer='Ainhoa García Puebla, Xabier Unzilla',
+    maintainer_email='agarciapuebla@gmail.com',
+    description=(
+        'Ingesta, calibración y procesamiento de imágenes con ROS 2 y OpenCV'
+    ),
     license='Apache-2.0',
     extras_require={
         'test': [
@@ -31,6 +33,7 @@ setup(
     entry_points={
         'console_scripts': [
             'ingestor_imagenes = vision_camara.ingestor_imagenes:main',
+            'corrector_imagenes = vision_camara.corrector_imagenes:main',
         ],
     },
 )
