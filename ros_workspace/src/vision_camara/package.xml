@@ -4,7 +4,8 @@
   <name>vision_camara</name>
   <version>0.0.0</version>
   <description>Ingesta, calibracion y procesamiento de imagenes con ROS 2 y OpenCV</description>
-  <maintainer email="laboratorio@todo.todo">laboratorio</maintainer>
+  <maintainer email="agarciapuebla@gmail.com">Ainhoa García Puebla</maintainer>
+  <maintainer email="xabierunzilla@gmail.com">Xabier Unzilla</maintainer>
   <license>Apache-2.0</license>
 
   <depend>rclpy</depend>
